@@ -39,6 +39,7 @@ const bookingSchema = new mongoose.Schema(
     },
     requestExpiresAt: Date,
     acceptedAt: Date,
+    nearbyNotifiedAt: Date, // "your labour is almost there" sent (index.js labour-location-update)
     arrivedAt: Date,
     startedAt: Date,
     completedAt: Date, // work finished (labour clicked Complete)

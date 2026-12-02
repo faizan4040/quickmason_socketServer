@@ -24,6 +24,7 @@ const port = process.env.PORT || 8000;
 const MAX_ACCURACY_M = Number(process.env.MAX_ACCURACY_M) || 2000;
 const ARRIVAL_RADIUS_M = Number(process.env.ARRIVAL_RADIUS_M) || 150;
 const ARRIVAL_MAX_ACC_M = Number(process.env.ARRIVAL_MAX_ACC_M) || 100;
+const NEARBY_RADIUS_M = Number(process.env.NEARBY_RADIUS_M) || 500; // "your labour is almost there" (once per job)
 const JOB_STATUSES = ["confirmed", "arrived", "started", "work_completed"]; // superset of old TRACKABLE
 const LABOUR_ROLE = process.env.LABOUR_ROLE || "laber"; // confirm this matches your User model role
 const DEBUG = process.env.SOCKET_DEBUG !== "false"; // set SOCKET_DEBUG=false to silence
@@ -220,6 +221,27 @@ io.on("connection", (socket) => {
       });
       // keep the DB fresh too: the "I've reached" check and the admin map read it
       saveLocation(socket.userId, lat, lon, 8000, 15).catch((e) => console.error("save loc:", e.message));
+
+      // almost there: once per job (DB-guarded, survives reconnects) → customer gets a heads-up
+      if (job.status === "confirmed" && job.site && !job.nearSent && Number(accuracy) <= 250) {
+        const d = distM(lat, lon, job.site[1], job.site[0]);
+        if (d <= NEARBY_RADIUS_M) {
+          job.nearSent = true;
+          Booking.findOneAndUpdate(
+            { _id: bookingId, labour: socket.userId, bookingStatus: "confirmed", nearbyNotifiedAt: null },
+            { $set: { nearbyNotifiedAt: new Date() } },
+            { returnDocument: "after" }
+          ).select("user").lean()
+            .then((b) => {
+              if (!b) return;
+              const p = { bookingId, distanceM: Math.round(d) };
+              io.to(`job-${bookingId}`).emit("labour-nearby", p);
+              io.to(`user-${b.user}`).emit("labour-nearby", p);
+              io.to("admins").emit("admin-booking-update", { bookingId, status: "nearby" });
+            })
+            .catch((e) => { job.nearSent = false; console.error("nearby:", e.message); });
+        }
+      }
 
       // automatic arrival: twice in a row, close to the site, with a good GPS fix
       if (job.status === "confirmed" && job.site && Number(accuracy) <= ARRIVAL_MAX_ACC_M) {
