@@ -13,6 +13,7 @@ const JOBS = [
   { path: "/api/cron/payments", everyMs: 5 * 60_000 },            // checkouts, refunds, accept timeouts, return refunds
   { path: "/api/cron/release-settlements", everyMs: 60 * 60_000 }, // escrow release + repair; recon/invoices once a day inside
   { path: "/api/cron/cod-dues", everyMs: 6 * 60 * 60_000 },        // runs once per IST day inside
+  { path: "/api/cron/finance-automation", everyMs: 6 * 60 * 60_000 }, // bank auto-match + due reminders; once per IST day inside
   { path: "/api/cron/product-stats", everyMs: 30 * 60_000 },
   { path: "/api/cron/courier-tracking", everyMs: 30 * 60_000 },     // courier scans the webhook missed (asks shipments silent for 1h)
 ];
