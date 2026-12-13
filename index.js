@@ -22,9 +22,9 @@ process.on("unhandledRejection", crash("unhandledRejection"));
 process.on("uncaughtException", crash("uncaughtException"));
 const port = process.env.PORT || 8000;
 const MAX_ACCURACY_M = Number(process.env.MAX_ACCURACY_M) || 2000;
-const ARRIVAL_RADIUS_M = Number(process.env.ARRIVAL_RADIUS_M) || 150;
+let ARRIVAL_RADIUS_M = Number(process.env.ARRIVAL_RADIUS_M) || 150; // live value: Admin → Distance Settings
 const ARRIVAL_MAX_ACC_M = Number(process.env.ARRIVAL_MAX_ACC_M) || 100;
-const NEARBY_RADIUS_M = Number(process.env.NEARBY_RADIUS_M) || 500; // "your labour is almost there" (once per job)
+let NEARBY_RADIUS_M = Number(process.env.NEARBY_RADIUS_M) || 500; // "your labour is almost there" (once per job)
 const JOB_STATUSES = ["confirmed", "arrived", "started", "work_completed"]; // superset of old TRACKABLE
 const LABOUR_ROLE = process.env.LABOUR_ROLE || "laber"; // confirm this matches your User model role
 const DEBUG = process.env.SOCKET_DEBUG !== "false"; // set SOCKET_DEBUG=false to silence
@@ -324,6 +324,29 @@ io.on("connection", (socket) => {
     .catch((e) => console.error("online update error:", e.message));
 });
 
+// Admin → Distance Settings (Next app saves them in "distancesettings"). Read every 60 s;
+// bad / missing values keep the current ones, so tracking never breaks.
+async function refreshDistances() {
+  try {
+    const doc = await mongoose.connection.collection("distancesettings").findOne({ key: "global" });
+    const v = doc?.values || {};
+    const arrival = Number(v.arrivalRadiusM);
+    const nearby = Number(v.nearbyRadiusM);
+    const okArrival = arrival >= 20 && arrival <= 1000;
+    const okNearby = nearby >= 100 && nearby <= 5000;
+    const nextArrival = okArrival ? arrival : ARRIVAL_RADIUS_M;
+    const nextNearby = okNearby ? nearby : NEARBY_RADIUS_M;
+    if (nextArrival >= nextNearby) return; // arrival must stay inside the "almost there" ring
+    if (nextArrival !== ARRIVAL_RADIUS_M || nextNearby !== NEARBY_RADIUS_M) {
+      ARRIVAL_RADIUS_M = nextArrival;
+      NEARBY_RADIUS_M = nextNearby;
+      log("distance settings:", { ARRIVAL_RADIUS_M, NEARBY_RADIUS_M });
+    }
+  } catch (e) {
+    console.error("distance settings read failed:", e.message);
+  }
+}
+
 // MUST be the same DB as the Next app (lib/databaseConnection.js uses "Sport-Ecommerce").
 // The URI's own db ("labourapp") has no users, so online/GPS updates were silently lost.
 mongoose
@@ -332,6 +355,8 @@ mongoose
     console.log("db connected:", mongoose.connection.name);
     server.listen(port, () => console.log("server started on", port));
     scheduler = startScheduler({ log: console.log });
+    refreshDistances();
+    setInterval(refreshDistances, 60_000).unref?.();
   })
   .catch((e) => { console.error("db error", e); process.exit(1); });
 
