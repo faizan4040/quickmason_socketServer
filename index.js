@@ -8,6 +8,7 @@ import { jwtVerify } from "jose";
 import User from "./models/User.model.js";
 import Booking from "./models/Booking.model.js";
 import { startScheduler } from "./scheduler.js";
+import { setupRedis, redisOn, claimOnce, redisStatus } from "./redis.js";
 
 dotenv.config();
 // error monitoring (off unless SENTRY_DSN is set) — loaded right after env so it sees SENTRY_DSN
@@ -56,7 +57,10 @@ const secretOk = (given) => {
 
 // health check for the hosting platform (Render / Railway) — also shows the cron scheduler's last runs
 let scheduler = null;
-app.get("/", (_req, res) => res.json({ ok: true, db: mongoose.connection.name || null, scheduler: scheduler?.status() || { enabled: false } }));
+app.get("/", (_req, res) => res.json({
+  ok: true, db: mongoose.connection.name || null, pid: process.pid,
+  redis: redisStatus(), scheduler: scheduler?.status() || { enabled: false },
+}));
 
 // only the Next.js backend (knows the secret) can push events
 app.post("/emit", (req, res) => {
@@ -66,8 +70,11 @@ app.post("/emit", (req, res) => {
   }
   const { event, userId, room, data } = req.body || {};
   if (!event) return res.status(400).json({ success: false });
-  if (data?.bookingId) for (const [k, v] of activeJobCache) if (v.bookingId === String(data.bookingId) || !v.bookingId) activeJobCache.delete(k);
-  if (event === "accept-booking" || event === "booking-update") activeJobCache.clear();
+  if (data?.bookingId || event === "accept-booking" || event === "booking-update") {
+    const msg = { event, bookingId: data?.bookingId ? String(data.bookingId) : null };
+    clearJobCache(msg);
+    if (redisOn()) io.serverSideEmit("job-cache-clear", msg); // the other instances drop theirs too
+  }
   if (room === "admins") io.to("admins").emit(event, data);
   else if (room === "support-staff") io.to("support-staff").emit(event, data); // staff with chat access (Team & Access)
   else if (userId) io.to(`user-${userId}`).emit(event, data);
@@ -110,12 +117,25 @@ io.use(async (socket, next) => {
 // support agents = the owner ("admin") or staff whose Job Role allows support chat ("support").
 // Staff never join "admins", so they never get other admin events (orders, bookings, ...).
 const isAgent = (s) => s.role === "admin" || s.role === "support";
-const roomSize = (r) => io.sockets.adapter.rooms.get(r)?.size || 0;
-const adminsOnline = () => roomSize("admins") + roomSize("support-staff") > 0;
+// room sizes count EVERY instance when the Redis adapter is on (a user may be connected to another copy)
+const localRoomSize = (r) => io.sockets.adapter.rooms.get(r)?.size || 0;
+async function roomSize(r) {
+  if (!redisOn()) return localRoomSize(r);
+  try { return (await io.in(r).fetchSockets()).length; }
+  catch (e) { log("roomSize fallback (local only):", e.message); return localRoomSize(r); }
+}
+const adminsOnline = async () => (await roomSize("admins")) + (await roomSize("support-staff")) > 0;
 
 const lastSaved = new Map(); // userId -> { t, lat, lon }  (DB write throttle)
 const activeJobCache = new Map(); // labourUserId -> { t, bookingId|null }
 const lastRoomEmit = new Map();   // labourUserId -> t
+
+// a booking changed: forget cached "live job" lookups (this instance; /emit tells the others)
+function clearJobCache({ event, bookingId } = {}) {
+  if (event === "accept-booking" || event === "booking-update") return activeJobCache.clear();
+  if (bookingId) for (const [k, v] of activeJobCache) if (v.bookingId === bookingId || !v.bookingId) activeJobCache.delete(k);
+}
+io.on("job-cache-clear", (msg) => clearJobCache(msg)); // sent by another instance via serverSideEmit
 
 // the labour's running live job (cached 20s) so GPS from ANY page reaches the customer's map
 async function activeJobOf(userId) {
@@ -152,7 +172,7 @@ io.on("connection", (socket) => {
   if (isAgent(socket)) io.emit("support:admin-presence", { online: true });
   else {
     io.to("admins").to("support-staff").emit("support:presence", { userId: socket.userId, online: true });
-    socket.emit("support:admin-presence", { online: adminsOnline() });
+    adminsOnline().then((online) => socket.emit("support:admin-presence", { online })).catch(() => {});
   }
 
   // ---- ALL handlers are registered BEFORE any await, so early events are never lost ----
@@ -283,13 +303,18 @@ io.on("connection", (socket) => {
   });
 
   // admin asks which users are connected right now
-  socket.on("support:presence-list", (ack) => {
+  socket.on("support:presence-list", async (ack) => {
     if (!isAgent(socket) || typeof ack !== "function") return;
-    const ids = [];
+    const ids = new Set();
     for (const [name, members] of io.sockets.adapter.rooms) {
-      if (name.startsWith("user-") && members.size > 0) ids.push(name.slice(5));
+      if (name.startsWith("user-") && members.size > 0) ids.add(name.slice(5));
     }
-    ack(ids);
+    if (redisOn()) {
+      try { // rooms on the other instances too (empty rooms are removed, so every name here is live)
+        for (const name of await io.of("/").adapter.allRooms()) if (name.startsWith("user-")) ids.add(name.slice(5));
+      } catch (e) { log("presence-list: other instances did not answer:", e.message); }
+    }
+    ack([...ids]);
   });
 
   // old chat relay (booking chat now mainly goes through /api/chat/send)
@@ -301,9 +326,8 @@ io.on("connection", (socket) => {
   socket.on("disconnect", async (reason) => {
     try {
       log("socket disconnected:", socket.id, reason, "user", socket.userId.slice(-4));
-      if (isAgent(socket)) io.emit("support:admin-presence", { online: adminsOnline() });
-      const room = io.sockets.adapter.rooms.get(`user-${socket.userId}`);
-      if (room && room.size > 0) return; // another tab/device still connected
+      if (isAgent(socket)) io.emit("support:admin-presence", { online: await adminsOnline() });
+      if ((await roomSize(`user-${socket.userId}`)) > 0) return; // another tab/device still connected (any instance)
       if (!isAgent(socket)) io.to("admins").to("support-staff").emit("support:presence", { userId: socket.userId, online: false });
       lastSaved.delete(socket.userId);
       await User.updateOne({ _id: socket.userId }, { $set: { socketId: null, isOnline: false } });
@@ -351,10 +375,11 @@ async function refreshDistances() {
 // The URI's own db ("labourapp") has no users, so online/GPS updates were silently lost.
 mongoose
   .connect(process.env.MONGODB_URI, { dbName: process.env.MONGODB_DB || "Sport-Ecommerce" })
-  .then(() => {
+  .then(async () => {
     console.log("db connected:", mongoose.connection.name);
+    await setupRedis(io, { log: console.log }); // before listen: every connection uses the right adapter
     server.listen(port, () => console.log("server started on", port));
-    scheduler = startScheduler({ log: console.log });
+    scheduler = startScheduler({ log: console.log, claim: claimOnce });
     refreshDistances();
     setInterval(refreshDistances, 60_000).unref?.();
   })

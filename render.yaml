@@ -26,3 +26,10 @@ services:
       # optional: error monitoring (leave unset to keep Sentry off)
       - key: SENTRY_DSN
         sync: false
+      # optional: Upstash Redis TCP URL (rediss://default:<password>@<host>:6379).
+      # Needed only to run 2+ instances (shared rooms, chat, GPS, one cron runner).
+      # Leave unset for a single instance — the server then uses the in-memory adapter.
+      - key: REDIS_URL
+        sync: false
+      - key: REDIS_PREFIX
+        value: "qm:"

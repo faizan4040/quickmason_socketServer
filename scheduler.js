@@ -19,7 +19,9 @@ const JOBS = [
 ];
 const TIMEOUT_MS = 70_000 // a bit more than the routes' maxDuration (60 s)
 
-export function startScheduler({ log = console.log } = {}) {
+// claim(name, ttlMs) → true when THIS instance should run the tick (redis.js claimOnce).
+// With 2+ socket instances each one has these timers, but only the winner of the tick calls the route.
+export function startScheduler({ log = console.log, claim = async () => true } = {}) {
   const base = String(process.env.APP_URL || "").replace(/\/+$/, "")
   const secret = process.env.CRON_SECRET
   if (process.env.SCHEDULER_ENABLED === "false" || !base || !secret) {
@@ -33,6 +35,9 @@ export function startScheduler({ log = console.log } = {}) {
     const s = state[job.path]
     if (s.running) return // previous call still going: skip this tick
     s.running = true
+    let mine = true
+    try { mine = await claim(`cron:${job.path}`, job.everyMs * 0.8) } catch { mine = true }
+    if (!mine) { s.running = false; s.lastStatus = "other-instance"; return }
     const t = Date.now()
     const ctrl = new AbortController()
     const kill = setTimeout(() => ctrl.abort(), TIMEOUT_MS)
